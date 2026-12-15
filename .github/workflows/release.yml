@@ -33,6 +33,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      issues: read
     uses: yohi/.github/.github/workflows/common-release-please.yml@8ece343c49b0520bf7df94fa7af326b9a1d1bddb
     with:
       label_driven: false
