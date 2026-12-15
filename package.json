@@ -44,13 +44,6 @@
   "engines": {
     "opencode": ">=2.1.4 <3"
   },
-  "devEngines": {
-    "runtime": {
-      "name": "opencode",
-      "version": "2.1.4",
-      "onFail": "error"
-    }
-  },
   "peerDependencies": {
     "@opencode/plugin": ">=2.1.4 <3",
     "@opentui/core": ">=0.6.8 <1",
