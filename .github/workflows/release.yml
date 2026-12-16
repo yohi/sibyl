@@ -2,60 +2,278 @@ name: release-please
 
 on:
   push:
-    branches:
-      - master
+    branches: [master]
+  pull_request:
+    branches: [master]
   workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full current master SHA for pending release recovery
+        required: true
+        type: string
+      expected_version:
+        description: Pending stable release version (without v)
+        required: true
+        type: string
+      artifact_sha256:
+        description: Expected SHA-256 of the previously verified tarball
+        required: true
+        type: string
 
 permissions:
-  contents: write
-  pull-requests: write
-  packages: write
+  contents: read
+
+concurrency:
+  group: sibyl-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release-please:
-    runs-on: ubuntu-slim
+  release:
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    uses: yohi/.github/.github/workflows/common-release-please.yml@8ece343c49b0520bf7df94fa7af326b9a1d1bddb
+    with:
+      label_driven: false
+
+  version-guard:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    uses: yohi/.github/.github/workflows/common-release-version-guard.yml@8ece343c49b0520bf7df94fa7af326b9a1d1bddb
+    with:
+      label_driven: false
+
+  pack:
+    needs: release
+    if: >-
+      ${{ !cancelled() &&
+      ((github.event_name == 'push' && needs.release.result == 'success' && needs.release.outputs.release_created == 'true') ||
+      (github.event_name == 'pull_request' && needs.release.result == 'skipped') ||
+      (github.event_name == 'workflow_dispatch' && needs.release.result == 'skipped' && github.ref == 'refs/heads/master')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      file: ${{ steps.pack.outputs.file }}
+      sha256: ${{ steps.pack.outputs.sha256 }}
+      integrity: ${{ steps.pack.outputs.integrity }}
+      version: ${{ steps.pack.outputs.version }}
     steps:
-      - uses: googleapis/release-please-action@c3fc4de07084f75a2b61a5b933069bda6edf3d5c # v4
-        id: release
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
-          release-type: node
-          target-branch: master
-
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        if: ${{ steps.release.outputs.release_created }}
-        with:
-          ref: ${{ steps.release.outputs.tag_name }}
-
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
-        if: ${{ steps.release.outputs.release_created }}
-        with:
-          bun-version: "1.3.14"
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: ${{ steps.release.outputs.release_created }}
-        with:
-          node-version: "22"
-          registry-url: "https://npm.pkg.github.com"
-          scope: "@yohi"
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-        if: ${{ steps.release.outputs.release_created }}
-
-      - name: Build
-        run: bun run build
-        if: ${{ steps.release.outputs.release_created }}
-
-      - name: Publish to GitHub Packages
-        run: npm publish --ignore-scripts
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate source identity
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        if: ${{ steps.release.outputs.release_created }}
-
-      - name: Pack and Upload Release Asset
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ needs.release.outputs.tag_name }}
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+          EXPECTED_VERSION: ${{ inputs.expected_version }}
+        shell: bash
         run: |
-          PACKAGE_FILE=$(npm pack)
-          gh release upload ${{ steps.release.outputs.tag_name }} $PACKAGE_FILE
+          set -euo pipefail
+          version="$(node -p 'require("./package.json").version')"
+          manifest="$(node -p 'require("./.release-please-manifest.json")["."]')"
+          [[ "$version" == "$manifest" ]]
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          if [[ "$EVENT" == push ]]; then
+            [[ "$TAG" == "v$version" ]]
+            [[ "$(git rev-list -n 1 "refs/tags/$TAG")" == "$GITHUB_SHA" ]]
+          elif [[ "$EVENT" == workflow_dispatch ]]; then
+            [[ "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ && "$EXPECTED_SHA" == "$GITHUB_SHA" ]]
+            [[ "$EXPECTED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+            [[ "$version" == "$EXPECTED_VERSION" ]]
+          fi
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.3.14'
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+      - run: bun run typecheck
+      - run: bun run build
+      - run: bun run test
+      - name: Pack and validate exact release tarball
+        id: pack
+        shell: bash
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        if: ${{ steps.release.outputs.release_created }}
+          EVENT: ${{ github.event_name }}
+          EXPECTED_DIGEST: ${{ inputs.artifact_sha256 }}
+        run: |
+          set -euo pipefail
+          npm pack --json --ignore-scripts > "$RUNNER_TEMP/pack.json"
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const [pack] = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + '/pack.json', 'utf8'));
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const names = new Set(pack.files.map(file => file.path));
+          if (pack.name !== pkg.name || pack.version !== pkg.version ||
+              pack.filename !== 'yohi-sibyl-' + pkg.version + '.tgz' ||
+              !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(pack.integrity)) throw Error('Invalid packed identity');
+          for (const entry of Object.values(pkg.exports)) {
+            for (const path of Object.values(entry)) {
+              if (!names.has(path.replace(/^\.\//, ''))) throw Error('Missing export: ' + path);
+            }
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'file=' + pack.filename + '\nversion=' + pkg.version + '\nintegrity=' + pack.integrity + '\n');
+          fs.writeFileSync(process.env.RUNNER_TEMP + '/pack-file', pack.filename);
+          NODE
+          file="$(cat "$RUNNER_TEMP/pack-file")"
+          digest="$(sha256sum "$file" | cut -d' ' -f1)"
+          if [[ "$EVENT" == workflow_dispatch ]]; then
+            [[ "$EXPECTED_DIGEST" =~ ^[a-f0-9]{64}$ && "$digest" == "$EXPECTED_DIGEST" ]]
+          fi
+          npm publish "./$file" --dry-run --ignore-scripts --registry=https://npm.pkg.github.com
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Tarball: %s\n\nSHA-256: %s\n' "$file" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: github.event_name != 'pull_request'
+        with:
+          name: sibyl-release
+          path: ${{ steps.pack.outputs.file }}
+          if-no-files-found: error
+
+  registry-preflight:
+    needs: [release, pack]
+    if: github.event_name == 'push' && needs.release.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      packages: read
+      contents: read
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          registry-url: https://npm.pkg.github.com
+          scope: '@yohi'
+      - name: Check authenticated package inventory
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.pack.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm view @yohi/sibyl versions dist-tags --json --prefer-online --registry=https://npm.pkg.github.com > "$RUNNER_TEMP/registry.json"
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const inventory = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + '/registry.json', 'utf8'));
+          const versions = inventory.versions;
+          const tags = inventory['dist-tags'];
+          if (!Array.isArray(versions) || !versions.length || !versions.every(v => typeof v === 'string') ||
+              !tags || typeof tags !== 'object' || !versions.includes(tags.latest) ||
+              Object.values(tags).some(v => !versions.includes(v))) throw Error('Registry inventory unavailable or inconsistent');
+          const target = process.env.VERSION;
+          if (versions.includes(target)) throw Error('Target version already exists; refusing publication');
+          // Never regress a channel. Stable versions can supersede prereleases
+          // with the same core. Compare prerelease identifiers per SemVer.
+          const parse = v => {
+            const m = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(v);
+            if (!m) throw Error('Unsupported registry version: ' + v);
+            const pre = m[4]?.split('.') ?? [];
+            if (pre.some(id => /^0\d+$/.test(id))) throw Error('Invalid prerelease');
+            return { core: m.slice(1, 4).map(BigInt), pre };
+          };
+          const compare = (a, b) => {
+            for (let i = 0; i < 3; i++) if (a.core[i] !== b.core[i]) return a.core[i] > b.core[i] ? 1 : -1;
+            if (!a.pre.length || !b.pre.length) return Number(!a.pre.length) - Number(!b.pre.length);
+            for (let i = 0; i < Math.min(a.pre.length, b.pre.length); i++) {
+              const x = a.pre[i], y = b.pre[i];
+              if (x === y) continue;
+              const xn = /^\d+$/.test(x), yn = /^\d+$/.test(y);
+              if (xn && yn) return BigInt(x) > BigInt(y) ? 1 : -1;
+              if (xn !== yn) return xn ? -1 : 1;
+              return x > y ? 1 : -1;
+            }
+            return Math.sign(a.pre.length - b.pre.length);
+          };
+          const candidate = parse(target);
+          for (const version of versions) {
+            if (compare(candidate, parse(version)) <= 0) throw Error('Registry version is not older than candidate: ' + version);
+          }
+          console.log(JSON.stringify({ versions, distTags: tags }));
+          NODE
+
+  publish:
+    needs: [release, pack, registry-preflight]
+    if: github.event_name == 'push' && needs.release.outputs.release_created == 'true'
+    permissions:
+      contents: read
+      packages: write
+    uses: yohi/.github/.github/workflows/common-publish-npm.yml@8ece343c49b0520bf7df94fa7af326b9a1d1bddb
+    with:
+      tag: ${{ needs.release.outputs.tag_name }}
+      artifact_name: sibyl-release
+      asset_file: ${{ needs.pack.outputs.file }}
+
+  assets:
+    needs: [release, pack, publish]
+    if: github.event_name == 'push' && needs.release.outputs.release_created == 'true'
+    permissions:
+      contents: write
+    uses: yohi/.github/.github/workflows/common-release-assets.yml@8ece343c49b0520bf7df94fa7af326b9a1d1bddb
+    with:
+      tag: ${{ needs.release.outputs.tag_name }}
+      artifact_name: sibyl-release
+      asset_file: ${{ needs.pack.outputs.file }}
+
+  verify:
+    needs: [release, pack, publish, assets]
+    if: github.event_name == 'push' && needs.release.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          registry-url: https://npm.pkg.github.com
+          scope: '@yohi'
+      - name: Verify published package and release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.pack.outputs.version }}
+          TAG: ${{ needs.release.outputs.tag_name }}
+          FILE: ${{ needs.pack.outputs.file }}
+          DIGEST: ${{ needs.pack.outputs.sha256 }}
+          INTEGRITY: ${{ needs.pack.outputs.integrity }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" == "v$VERSION" ]]
+          channel=latest
+          if [[ "$VERSION" == *-* ]]; then channel=next; fi
+          actual="$(npm view "@yohi/sibyl@$VERSION" dist.integrity --json --prefer-online --registry=https://npm.pkg.github.com | jq -er '.')"
+          [[ "$actual" == "$INTEGRITY" ]]
+          actual_version="$(npm view @yohi/sibyl dist-tags --json --prefer-online --registry=https://npm.pkg.github.com | jq -er --arg channel "$channel" '.[$channel]')"
+          [[ "$actual_version" == "$VERSION" ]]
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$FILE" --dir "$RUNNER_TEMP"
+          [[ "$(sha256sum "$RUNNER_TEMP/$FILE" | cut -d' ' -f1)" == "$DIGEST" ]]
+
+  recover-pending:
+    needs: pack
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+    permissions:
+      contents: write
+      packages: write
+      pull-requests: write
+      issues: write
+    uses: yohi/.github/.github/workflows/common-recover-pending-release.yml@8ece343c49b0520bf7df94fa7af326b9a1d1bddb
+    with:
+      expected_sha: ${{ inputs.expected_sha }}
+      expected_version: ${{ inputs.expected_version }}
+      artifact_name: sibyl-release
+      asset_file: ${{ needs.pack.outputs.file }}
+      artifact_sha256: ${{ inputs.artifact_sha256 }}
