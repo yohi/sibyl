@@ -1,5 +1,15 @@
 # Changelog
 
+## [3.0.2](https://github.com/yohi/sibyl/compare/v3.0.1...v3.0.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* **release:** npm公開エラーを解消し共通リリース基盤へ移行する ([e3dd8bd](https://github.com/yohi/sibyl/commit/e3dd8bd6227b70ce463595b812ba534a9b65cdba))
+* **release:** npm公開エラーを解消し共通リリース基盤へ移行する ([329c3e2](https://github.com/yohi/sibyl/commit/329c3e22f27fa58540c27addfd5fabc9f2617544))
+* **release:** 互換性契約テストとビルド順序を修正する ([7406222](https://github.com/yohi/sibyl/commit/74062226cd258f5b9fced176b5b360464945ddc7))
+* **release:** 共通リリースの呼出権限を適合させる ([43a2bea](https://github.com/yohi/sibyl/commit/43a2beae88cf81e5bf019a828fa036e31e2fb000))
+
 ## [3.0.1](https://github.com/yohi/sibyl/compare/v3.0.0...v3.0.1) (2026-10-30)
 
 
